@@ -517,7 +517,12 @@ class NonLocalModel(nn.Module):
 
         # Non-linear transform with skip connection
         update = h_fine * exp_m1_rho_total
-        if features.is_cuda and not torch.is_grad_enabled() and features.size(0) > 256:
+        if (
+            features.is_cuda
+            and not torch.jit.is_tracing()
+            and not torch.is_grad_enabled()
+            and features.size(0) > 256
+        ):
             # Preserve the input-channel reduction while limiting temporary storage.
             block_size = 256
             first_block = self.concat_layer(
