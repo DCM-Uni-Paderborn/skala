@@ -318,7 +318,8 @@ def test_nonlocal_model_snapshot() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-def test_nonlocal_model_cuda_split_linear_matches_concat() -> None:
+@pytest.mark.parametrize("num_fine", [10, 257])
+def test_nonlocal_model_cuda_matches_concat(num_fine: int) -> None:
     torch.manual_seed(42)
     sph_irreps = Irreps.spherical_harmonics(1, p=1)
     nlm = NonLocalModel(
@@ -330,7 +331,7 @@ def test_nonlocal_model_cuda_split_linear_matches_concat() -> None:
         correlation=1,
     ).cuda()
 
-    num_fine, num_coarse = 10, 4
+    num_coarse = 4
     h = torch.randn(num_fine, num_coarse, 256, device="cuda", requires_grad=True)
     distance_ft = (
         torch.randn(num_fine, num_coarse, 3, device="cuda").abs().requires_grad_()
@@ -354,6 +355,8 @@ def test_nonlocal_model_cuda_split_linear_matches_concat() -> None:
     differentiated = (*inputs, concat_linear.weight, concat_linear.bias)
     actual = nlm(*inputs)
     actual_grads = torch.autograd.grad(actual.sum(), differentiated)
+    with torch.no_grad():
+        inference = nlm(*inputs)
 
     h_prepared = nlm.pre_down_layer(h)
     down = nlm.tp_down(h_prepared, direction_ft, distance_weights=distance_ft)
@@ -367,6 +370,7 @@ def test_nonlocal_model_cuda_split_linear_matches_concat() -> None:
     expected_grads = torch.autograd.grad(expected.sum(), differentiated)
 
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+    torch.testing.assert_close(inference, expected, rtol=2e-5, atol=2e-5)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
         torch.testing.assert_close(actual_grad, expected_grad, rtol=2e-5, atol=2e-5)
 

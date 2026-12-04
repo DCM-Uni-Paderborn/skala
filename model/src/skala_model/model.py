@@ -517,22 +517,19 @@ class NonLocalModel(nn.Module):
 
         # Non-linear transform with skip connection
         update = h_fine * exp_m1_rho_total
-        if features.is_cuda:
-            concat_linear = self.concat_layer[0]
-            assert isinstance(concat_linear, nn.Linear)
-            features = torch.nn.functional.linear(
-                features,
-                concat_linear.weight[:, : self.input_nf],
-                concat_linear.bias,
+        if features.is_cuda and not torch.is_grad_enabled() and features.size(0) > 256:
+            # Preserve the input-channel reduction while limiting temporary storage.
+            block_size = 256
+            first_block = self.concat_layer(
+                torch.cat([features[:block_size], update[:block_size]], dim=-1)
             )
-            features = features + torch.nn.functional.linear(
-                update,
-                concat_linear.weight[:, self.input_nf :],
-            )
-            result = self.concat_layer[1](features)
-            assert isinstance(result, torch.Tensor)
+            result = first_block.new_empty(features.shape)
+            result[:block_size] = first_block
+            for first in range(block_size, features.size(0), block_size):
+                last = first + block_size
+                block = torch.cat([features[first:last], update[first:last]], dim=-1)
+                result[first:last] = self.concat_layer(block)
             return result
-
         features = torch.cat([features, update], dim=-1)
         result = self.concat_layer(features)
         assert isinstance(result, torch.Tensor)
