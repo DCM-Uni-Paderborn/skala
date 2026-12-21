@@ -41,6 +41,7 @@ configure_file(
 # --- core object library ----------------------------------------------------
 add_library(skalaxc_core STATIC
   atomic_domain_assignment.cxx
+  conventional_driver.cxx
   debug_log.cxx
   diagnostics.cxx
   model_grid_layout.cxx
@@ -92,7 +93,7 @@ if(SKALAXC_ENABLE_OPENMP)
   target_link_libraries(skalaxc_core PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
-target_compile_features(skalaxc_core PUBLIC cxx_std_17)
+target_compile_features(skalaxc_core PUBLIC cxx_std_20)
 
 set_target_properties(skalaxc_core PROPERTIES
   POSITION_INDEPENDENT_CODE ON
@@ -130,7 +131,11 @@ endif()
 
 foreach(_skalaxc_interface_property
     INTERFACE_INCLUDE_DIRECTORIES
-    INTERFACE_LINK_LIBRARIES)
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+    INTERFACE_COMPILE_DEFINITIONS
+    INTERFACE_COMPILE_OPTIONS
+    INTERFACE_LINK_LIBRARIES
+    INTERFACE_LINK_OPTIONS)
   get_target_property(_skalaxc_interface_value skalaxc
                       ${_skalaxc_interface_property})
   if(_skalaxc_interface_property STREQUAL "INTERFACE_INCLUDE_DIRECTORIES")
@@ -138,9 +143,13 @@ foreach(_skalaxc_interface_property
       "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
       "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>"
       "$<INSTALL_INTERFACE:include>")
+  elseif(_skalaxc_interface_property STREQUAL "INTERFACE_LINK_OPTIONS")
+    list(REMOVE_ITEM _skalaxc_interface_value
+      "$<BUILD_INTERFACE:LINKER:-rpath-link,$<TARGET_FILE_DIR:libtorch>>")
   endif()
+  string(TOLOWER "${_skalaxc_interface_value}" _skalaxc_interface_value)
   if(_skalaxc_interface_value MATCHES
-      "[Gg]au[Xx][Cc]|[Tt]orch|c10|[Ee]igen|[Ee]xch[Cc][Xx]|[Ii]ntegrator[Xx][Xx]|[Nn]lohmann")
+      "gauxc|gau2grid|libxc([.:/]|$)|libgg[.]|torch|c10|eigen|exchcxx|integratorxx|nlohmann|highfive|skalaxc_core")
     message(FATAL_ERROR
       "Private dependencies must not appear in skalaxc's ${_skalaxc_interface_property}: "
       "${_skalaxc_interface_value}")
@@ -149,10 +158,10 @@ endforeach()
 unset(_skalaxc_interface_property)
 unset(_skalaxc_interface_value)
 
-target_compile_features(skalaxc PUBLIC cxx_std_17)
+target_compile_features(skalaxc PUBLIC cxx_std_20)
 target_compile_definitions(skalaxc PRIVATE SKALAXC_BUILDING_LIBRARY)
 
-# SKALAXC_EXCEPTION puts __FILE__ into messages that reach users (through
+# Exception source locations put file names into messages that reach users (through
 # skalaxc_last_error_message and the Python and Fortran bindings). Report paths
 # relative to the SkalaXC source directory, so neither those messages nor the
 # library carry the path of the machine that built it. Unlike

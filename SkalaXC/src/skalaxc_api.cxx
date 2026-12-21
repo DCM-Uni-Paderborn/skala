@@ -28,19 +28,24 @@
 #include <gauxc/util/mpi.hpp>
 #include <gauxc/xc_integrator/local_work_driver.hpp>
 #include <gauxc/xc_task.hpp>
+#include <integratorxx/quadratures/s2/lebedev_laikov.hpp>
 
+#include "conventional_driver.hpp"
 #include "host/atomic_domain_load_balancer.hpp"
 #include "host/eigen_types.hpp"
 #include "host/skala_host_driver.hpp"
 #include "skala_driver.hpp"
 
 #ifdef SKALAXC_HAS_CUDA
+#include "device/cuda_error.hpp"
 #include "device/skala_device_driver.hpp"
 #endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <format>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -100,6 +105,10 @@ struct MolecularWeights::Impl {
 
 namespace detail {
 
+struct ScreenedShell {
+  GauXC::Shell<double> native;
+};
+
 struct IntegratorCore::Impl {
   std::unique_ptr<SkalaDriver> driver;
   std::int64_t nbf = 0;
@@ -109,11 +118,14 @@ struct IntegratorCore::Impl {
 /// Grants this implementation TU access to the opaque pipeline-stage internals.
 /// impl() rejects moved-from objects (null pimpl_) instead of dereferencing.
 struct Access {
+  static GauXC::Shell<double> shell(const Shell<double>& s) {
+    return s.screening()->native;
+  }
+
   template <typename Impl>
   static Impl* checked(Impl* p, const char* what) {
     if (p == nullptr)
-      throw Exception(std::string("SkalaXC ") + what +
-                      " is in a moved-from state");
+      throw Exception(std::format("SkalaXC {} is in a moved-from state", what));
     return p;
   }
 
@@ -164,14 +176,12 @@ void activate_cuda_device(types::DeviceId device_id) {
   int device_count = 0;
   auto status = cudaGetDeviceCount(&device_count);
   if (status != cudaSuccess)
-    throw Exception(std::string("Failed to query CUDA devices: ") +
-                    cudaGetErrorString(status));
+    throw Exception(std::format("Failed to query CUDA devices: {}", status));
   if (device_id.raw() < 0 || device_id.raw() >= device_count)
     throw Exception("CUDA device_id is outside the available device range");
   status = cudaSetDevice(device_id.raw());
   if (status != cudaSuccess)
-    throw Exception(std::string("Failed to select CUDA device: ") +
-                    cudaGetErrorString(status));
+    throw Exception(std::format("Failed to select CUDA device: {}", status));
 }
 #endif
 
@@ -180,11 +190,7 @@ void activate_cuda_device(types::DeviceId device_id) {
 // on it); this tolerance only absorbs input round-off. Matching shells are
 // snapped to the atom's exact coordinates because GauXC matches them exactly.
 constexpr double kShellCenterTolerance = 1e-6;
-// GauXC finds each shell's cutoff radius by walking in 0.01-bohr steps until
-// its radial function crosses this tolerance. The bounds below keep that walk
-// finite: it takes ~1/sqrt(alpha) steps, never ends if the radial peak stays
-// below the tolerance, and normalization overflows for extreme coefficients.
-constexpr double kGauXCShellTolerance = 1e-10;
+// Keep extreme exponents and coefficients out of shell normalization.
 constexpr double kMinExponent = 1e-8;
 constexpr double kMaxExponent = 1e12;
 constexpr double kMinCoefficient = 1e-30;
@@ -195,12 +201,10 @@ void validate_molecule(const Molecule& mol) {
   for (std::size_t i = 0; i < mol.size(); ++i) {
     const auto& a = mol[i];
     if (a.Z.raw() < 1 || a.Z.raw() > max_atomic_number)
-      throw Exception("Atom " + std::to_string(i) +
-                      " has an atomic number outside [1," +
-                      std::to_string(max_atomic_number) + "]");
+      throw Exception(std::format("Atom {} has an atomic number outside [1,{}]",
+                                  i, max_atomic_number));
     if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z))
-      throw Exception("Atom " + std::to_string(i) +
-                      " has a non-finite coordinate");
+      throw Exception(std::format("Atom {} has a non-finite coordinate", i));
   }
 }
 
@@ -218,46 +222,18 @@ void validate_basis(const BasisSet<double>& basis, const Molecule& mol,
   if (basis.empty()) throw Exception("SkalaXC basis set must not be empty");
   for (std::size_t i = 0; i < basis.size(); ++i) {
     const auto& s = basis[i];
-    const std::string shell = "Shell " + std::to_string(i);
     if (s.nprim() < 1 || s.nprim() > 32)
       throw Exception("Shell primitive count must be in [1,32]");
     if (s.l() < 0 || s.l() > max_l)
-      throw Exception(shell + " has angular momentum " + std::to_string(s.l()) +
-                      " outside the supported range [0," +
-                      std::to_string(max_l) + "]");
-    double max_coefficient = 0.0;
-    double radial_peak = 0.0;
-    for (std::int32_t p = 0; p < s.nprim(); ++p) {
-      const double alpha = s.alpha_data()[p];
-      const double coefficient = std::abs(s.coeff_data()[p]);
-      if (!(alpha >= kMinExponent && alpha <= kMaxExponent))
-        throw Exception(shell + " has an exponent outside [" +
-                        std::to_string(kMinExponent) + ", " +
-                        std::to_string(kMaxExponent) + "]");
-      if (!std::isfinite(coefficient))
-        throw Exception(shell + " has a non-finite contraction coefficient");
-      max_coefficient = std::max(max_coefficient, coefficient);
-      // Peak of |c| r^l exp(-alpha r^2).
-      const double shape =
-          s.l() == 0
-              ? 1.0
-              : std::pow(s.l() / (2.0 * alpha * std::exp(1.0)), 0.5 * s.l());
-      radial_peak = std::max(radial_peak, coefficient * shape);
-    }
-    if (!(max_coefficient >= kMinCoefficient &&
-          max_coefficient <= kMaxCoefficient))
-      throw Exception(shell + " has contraction coefficients outside [" +
-                      std::to_string(kMinCoefficient) + ", " +
-                      std::to_string(kMaxCoefficient) + "]");
-    if (!s.normalized() && radial_peak < kGauXCShellTolerance)
-      throw Exception(shell +
-                      " has an unnormalized radial function below the "
-                      "shell tolerance");
+      throw Exception(std::format(
+          "Shell {} has angular momentum {} outside the supported range [0,{}]",
+          i, s.l(), max_l));
     const double* O = s.O_data();
     if (!std::isfinite(O[0]) || !std::isfinite(O[1]) || !std::isfinite(O[2]))
-      throw Exception(shell + " has a non-finite center");
+      throw Exception(std::format("Shell {} has a non-finite center", i));
     if (atom_at(mol, O) == nullptr)
-      throw Exception(shell + " is not centered on any atom of the molecule");
+      throw Exception(std::format(
+          "Shell {} is not centered on any atom of the molecule", i));
   }
 }
 
@@ -275,20 +251,9 @@ GauXC::BasisSet<double> to_gauxc(const BasisSet<double>& basis,
   GauXC::BasisSet<double> out;
   out.reserve(basis.size());
   for (const auto& s : basis) {
-    const std::int32_t nprim = s.nprim();
-    GauXC::Shell<double>::prim_array alpha;
-    alpha.fill(0.0);
-    GauXC::Shell<double>::prim_array coeff;
-    coeff.fill(0.0);
-    for (std::int32_t i = 0; i < nprim; ++i) {
-      alpha[i] = s.alpha_data()[i];
-      coeff[i] = s.coeff_data()[i];
-    }
+    out.push_back(detail::Access::shell(s));
     const Atom& atom = *atom_at(mol, s.O_data());
-    GauXC::Shell<double>::cart_array O{atom.x, atom.y, atom.z};
-    out.push_back(GauXC::Shell<double>(
-        GauXC::PrimSize(nprim), GauXC::AngularMomentum(s.l()),
-        GauXC::SphericalType(s.pure()), alpha, coeff, O, s.normalized()));
+    out.back().O() = {atom.x, atom.y, atom.z};
   }
   return out;
 }
@@ -331,6 +296,26 @@ GauXC::AtomicGridSizeDefault to_gauxc(AtomicGridSizeDefault g) {
       return GauXC::AtomicGridSizeDefault::GM3;
     case AtomicGridSizeDefault::GM5:
       return GauXC::AtomicGridSizeDefault::GM5;
+    case AtomicGridSizeDefault::PySCF0:
+      return GauXC::AtomicGridSizeDefault::PySCF0;
+    case AtomicGridSizeDefault::PySCF1:
+      return GauXC::AtomicGridSizeDefault::PySCF1;
+    case AtomicGridSizeDefault::PySCF2:
+      return GauXC::AtomicGridSizeDefault::PySCF2;
+    case AtomicGridSizeDefault::PySCF3:
+      return GauXC::AtomicGridSizeDefault::PySCF3;
+    case AtomicGridSizeDefault::PySCF4:
+      return GauXC::AtomicGridSizeDefault::PySCF4;
+    case AtomicGridSizeDefault::PySCF5:
+      return GauXC::AtomicGridSizeDefault::PySCF5;
+    case AtomicGridSizeDefault::PySCF6:
+      return GauXC::AtomicGridSizeDefault::PySCF6;
+    case AtomicGridSizeDefault::PySCF7:
+      return GauXC::AtomicGridSizeDefault::PySCF7;
+    case AtomicGridSizeDefault::PySCF8:
+      return GauXC::AtomicGridSizeDefault::PySCF8;
+    case AtomicGridSizeDefault::PySCF9:
+      return GauXC::AtomicGridSizeDefault::PySCF9;
   }
   throw Exception("Unknown SkalaXC AtomicGridSize");
 }
@@ -348,6 +333,51 @@ GauXC::XCWeightAlg to_gauxc(XCWeightAlg a) {
 }
 
 }  // namespace
+
+namespace detail {
+
+ShellSnapshot make_screened_shell(
+    int nprim, int l, int pure, const std::array<double, max_primitives>& alpha,
+    const std::array<double, max_primitives>& coeff, bool normalize,
+    double tolerance) {
+  if (nprim < 1 || nprim > max_primitives)
+    throw Exception("Shell primitive count must be in [1,32]");
+  double max_coeff = 0.0;
+  for (int i = 0; i < nprim; ++i) {
+    if (!(alpha[i] >= kMinExponent && alpha[i] <= kMaxExponent))
+      throw Exception("Shell exponent must be in [1e-8, 1e12]");
+    if (!std::isfinite(coeff[i]))
+      throw Exception("Shell has a non-finite contraction coefficient");
+    max_coeff = std::max(max_coeff, std::abs(coeff[i]));
+  }
+  if (!(max_coeff >= kMinCoefficient && max_coeff <= kMaxCoefficient))
+    throw Exception(
+        "Shell maximum absolute contraction coefficient must be in [1e-30, "
+        "1e30]");
+  try {
+    return std::make_shared<ScreenedShell>(GauXC::Shell<double>(
+        GauXC::PrimSize(nprim), GauXC::AngularMomentum(l),
+        GauXC::SphericalType(pure), alpha, coeff, {}, normalize, tolerance));
+  } catch (const std::domain_error& e) {
+    throw Exception(e.what());
+  }
+}
+
+ShellSnapshot rescreen_shell(const ScreenedShell& previous, double tolerance) {
+  auto next = std::make_shared<ScreenedShell>(previous);
+  try {
+    next->native.set_shell_tolerance(tolerance);
+  } catch (const std::domain_error& e) {
+    throw Exception(e.what());
+  }
+  return next;
+}
+
+double shell_cutoff_radius(const ScreenedShell& shell) noexcept {
+  return shell.native.cutoff_radius();
+}
+
+}  // namespace detail
 
 #ifdef SKALAXC_HAS_HDF5
 // ===========================================================================
@@ -453,9 +483,11 @@ MolGrid::~MolGrid() = default;
 MolGrid::MolGrid(MolGrid&&) noexcept = default;
 MolGrid& MolGrid::operator=(MolGrid&&) noexcept = default;
 
-MolGrid MolGridFactory::create_default_molgrid(
-    const Molecule& mol, PruningScheme pruning_scheme, BatchSize batch_size,
-    RadialQuad radial_quad, AtomicGridSizeDefault grid_size) {
+namespace {
+template <typename... Sizes>
+MolGrid make_molgrid(const Molecule& mol, PruningScheme pruning_scheme,
+                     BatchSize batch_size, RadialQuad radial_quad,
+                     Sizes... sizes) {
   try {
     if (batch_size.raw() <= 0)
       throw Exception("SkalaXC batch size must be positive");
@@ -463,7 +495,7 @@ MolGrid MolGridFactory::create_default_molgrid(
     GauXC::Molecule gmol = to_gauxc(mol);
     GauXC::MolGrid gmg = GauXC::MolGridFactory::create_default_molgrid(
         gmol, to_gauxc(pruning_scheme), GauXC::BatchSize(batch_size.raw()),
-        to_gauxc(radial_quad), to_gauxc(grid_size));
+        to_gauxc(radial_quad), sizes...);
     return detail::Access::make_molgrid(
         std::make_unique<MolGrid::Impl>(std::move(gmg)));
   } catch (const Exception&) {
@@ -471,6 +503,34 @@ MolGrid MolGridFactory::create_default_molgrid(
   } catch (const std::exception& e) {
     throw Exception(e.what());
   }
+}
+}  // namespace
+
+MolGrid MolGridFactory::create_default_molgrid(
+    const Molecule& mol, PruningScheme pruning_scheme, BatchSize batch_size,
+    RadialQuad radial_quad, AtomicGridSizeDefault grid_size) {
+  return make_molgrid(mol, pruning_scheme, batch_size, radial_quad,
+                      to_gauxc(grid_size));
+}
+
+MolGrid MolGridFactory::create_default_molgrid(
+    const Molecule& mol, PruningScheme pruning_scheme, BatchSize batch_size,
+    RadialQuad radial_quad, RadialSize radial_size, AngularSize angular_size) {
+  using Lebedev =
+      IntegratorXX::quadrature_traits<IntegratorXX::LebedevLaikov<double>>;
+  if (Lebedev::algebraic_order_by_npts(angular_size.raw()) < 0)
+    throw Exception("Unsupported Lebedev angular size");
+  // GauXC's pruning schemes split the radial shells into three regions.
+  const bool pruned = pruning_scheme != PruningScheme::Unpruned;
+  if (radial_size.raw() < (pruned ? 5 : 1))
+    throw Exception("Too few radial points for the selected pruning scheme");
+  if (radial_size.raw() >
+      std::numeric_limits<std::int32_t>::max() /
+          std::max<std::int64_t>(angular_size.raw(), pruned ? 50 : 1))
+    throw Exception("Atomic grid exceeds the supported point count");
+  return make_molgrid(mol, pruning_scheme, batch_size, radial_quad,
+                      GauXC::RadialSize(radial_size.raw()),
+                      GauXC::AngularSize(angular_size.raw()));
 }
 
 // ===========================================================================
@@ -678,8 +738,6 @@ std::unique_ptr<IntegratorCore> make_integrator_core(
     ExecutionSpace ex, const functional_type& func, const LoadBalancer& lb,
     TimingSettings timing_settings, DomainBatchMode domain_batch_mode) {
   try {
-    if (func.empty())
-      throw Exception("SkalaXC functional model must not be empty");
     const auto* lbimpl = Access::impl(lb);
     if (ex != lbimpl->ex)
       throw Exception(
@@ -693,14 +751,18 @@ std::unique_ptr<IntegratorCore> make_integrator_core(
           "SkalaXC XCIntegratorFactory requires modified weights; call "
           "MolecularWeights::modify_weights first");
     auto impl = std::make_unique<IntegratorCore::Impl>();
-    if (ex == ExecutionSpace::Host) {
+    if (func.is_conventional()) {
+      impl->driver = make_conventional_driver(
+          ex, lbimpl->lb, func.name(), lbimpl->device_id,
+          lbimpl->device_memory_fraction, timing_settings, domain_batch_mode);
+    } else if (ex == ExecutionSpace::Host) {
       impl->driver = std::make_unique<SkalaHostDriver>(
-          lbimpl->lb, lbimpl->raw_weights, func.model(), timing_settings,
+          lbimpl->lb, lbimpl->raw_weights, func.name(), timing_settings,
           domain_batch_mode);
     } else {
 #ifdef SKALAXC_HAS_CUDA
       impl->driver = std::make_unique<SkalaDeviceDriver>(
-          lbimpl->lb, lbimpl->raw_weights, func.model(), lbimpl->device_id,
+          lbimpl->lb, lbimpl->raw_weights, func.name(), lbimpl->device_id,
           lbimpl->device_memory_fraction, timing_settings, domain_batch_mode);
 #else
       throw Exception("SkalaXC was built without CUDA support");
@@ -719,4 +781,4 @@ std::unique_ptr<IntegratorCore> make_integrator_core(
 
 }  // namespace detail
 
-}  // namespace SkalaXC
+}  // namespace

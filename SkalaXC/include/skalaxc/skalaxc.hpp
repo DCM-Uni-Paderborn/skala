@@ -7,9 +7,8 @@
  * MolecularWeights -> functional_type -> XCIntegratorFactory -> XCIntegrator)
  * so GauXC-style host code ports by changing only the namespace. SkalaXC owns
  * ABI-isolated replicas of the value types; only the host UKS methods SkalaXC
- * actually supports (eval_exc_vxc, eval_exc_grad) are exposed. The Skala ML
- * model selector lives on SkalaXC::functional_type -- the single semantic
- * deviation from GauXC (whose functional_type is an ExchCXX functional).
+ * actually supports (eval_exc_vxc, eval_exc_grad) are exposed. Functional
+ * selectors distinguish TorchScript models from conventional GauXC functionals.
  *
  * ABI isolation contract: this header includes no GauXC or LibTorch headers
  * and exposes no GauXC/Torch/Eigen types. All such usage is confined to the
@@ -23,9 +22,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -199,6 +201,37 @@ inline constexpr std::int32_t max_angular_momentum = 6;
 /** @brief Largest number of primitives in a shell. */
 inline constexpr std::int32_t max_primitives = 32;
 
+namespace detail {
+struct ScreenedShell;
+/** @brief Immutable backend shell, shared until a tolerance change. */
+using ShellSnapshot = std::shared_ptr<const ScreenedShell>;
+/**
+ * @brief Realize a shell directly at the selected screening tolerance.
+ * @param nprim Number of active primitives.
+ * @param l Angular momentum.
+ * @param pure Spherical-shell indicator.
+ * @param alpha Primitive exponents.
+ * @param coeff Contraction coefficients.
+ * @param normalize Whether to normalize before computing the cutoff.
+ * @param tolerance Finite radial screening threshold.
+ * @return Immutable shell with realized coefficients and screening radius.
+ */
+SKALAXC_EXPORT ShellSnapshot make_screened_shell(
+    int nprim, int l, int pure, const std::array<double, max_primitives>& alpha,
+    const std::array<double, max_primitives>& coeff, bool normalize,
+    double tolerance);
+/**
+ * @brief Recompute screening on a private copy.
+ * @param shell Previously realized shell.
+ * @param tolerance New finite radial threshold.
+ * @return Rescreened shell.
+ */
+SKALAXC_EXPORT ShellSnapshot rescreen_shell(const ScreenedShell& shell,
+                                            double tolerance);
+/** @param shell Realized shell. @return Radial cutoff in bohr. */
+SKALAXC_EXPORT double shell_cutoff_radius(const ScreenedShell& shell) noexcept;
+}  // namespace detail
+
 /** @brief A single atom (nucleus). Coordinates are in bohr. */
 struct Atom {
   AtomicNumber Z;  ///< atomic number
@@ -253,6 +286,7 @@ class Shell {
  public:
   using prim_array = std::array<F, 32>;      ///< Primitive storage type.
   using cart_array = std::array<double, 3>;  ///< Cartesian center type.
+  static constexpr double default_tolerance = 1e-10;  ///< GauXC default.
 
   Shell() = default;
 
@@ -266,11 +300,15 @@ class Shell {
    * @param coeff Contraction coefficients; only the first @p nprim are used.
    * @param O Shell center in bohr.
    * @param normalize Whether to normalize the realized shell.
+   * @param tolerance Initial radial screening threshold; nonpositive disables
+   * screening.
    * @throws Exception If @p nprim or @p l is out of range. Exponents,
-   *         coefficients and the center are checked when the pipeline is built.
+   *         coefficients are checked when screening is first needed; the
+   *         center is checked when the pipeline is built.
    */
   Shell(PrimSize nprim, AngularMomentum l, SphericalType pure, prim_array alpha,
-        prim_array coeff, cart_array O, bool normalize = true)
+        prim_array coeff, cart_array O, bool normalize = true,
+        double tolerance = default_tolerance)
       : nprim_(nprim.raw()),
         l_(l.raw()),
         pure_(pure.raw()),
@@ -286,6 +324,7 @@ class Shell {
       throw Exception("Shell angular momentum " + std::to_string(l_) +
                       " is outside [0, " +
                       std::to_string(max_angular_momentum) + "]");
+    set_tolerance(tolerance);
   }
 
   /** @return Number of primitives. */
@@ -296,6 +335,28 @@ class Shell {
   std::int32_t pure() const { return pure_; }
   /** @return Whether normalization was requested. */
   bool normalized() const { return normalize_; }
+  /** @return Current radial screening tolerance. */
+  double tolerance() const {
+    return screened_ ? tolerance_ : default_tolerance;
+  }
+  /** @return Current screening radius in bohr, or infinity if disabled. */
+  double cutoff_radius() const {
+    return detail::shell_cutoff_radius(*screening());
+  }
+  /**
+   * @brief Recompute this shell's cutoff without modifying existing load
+   * balancers.
+   * @param tolerance Finite radial threshold; nonpositive disables screening.
+   * @throws Exception If the cutoff cannot be computed; the shell is unchanged.
+   */
+  void set_tolerance(double tolerance) {
+    if (!std::isfinite(tolerance))
+      throw Exception("Shell tolerance must be finite");
+    if (tolerance == this->tolerance()) return;
+    screened_ = screened_ ? detail::rescreen_shell(*screened_, tolerance)
+                          : realize(tolerance);
+    tolerance_ = tolerance;
+  }
 
   /** @return Pointer to the primitive exponent storage. */
   const F* alpha_data() const { return alpha_.data(); }
@@ -312,6 +373,18 @@ class Shell {
   std::int32_t size() const { return pure_ ? pure_size() : cart_size(); }
 
  private:
+  friend struct detail::Access;
+  detail::ShellSnapshot screening() const {
+    return screened_ ? screened_ : realize(default_tolerance);
+  }
+  detail::ShellSnapshot realize(double tolerance) const {
+    std::array<double, max_primitives> alpha{}, coeff{};
+    std::copy_n(alpha_.begin(), nprim_, alpha.begin());
+    std::copy_n(coeff_.begin(), nprim_, coeff.begin());
+    return detail::make_screened_shell(nprim_, l_, pure_, alpha, coeff,
+                                       normalize_, tolerance);
+  }
+
   std::int32_t nprim_ = 0;
   std::int32_t l_ = 0;
   std::int32_t pure_ = 1;
@@ -319,6 +392,8 @@ class Shell {
   prim_array coeff_{};
   cart_array O_{};
   bool normalize_ = true;
+  double tolerance_ = default_tolerance;
+  detail::ShellSnapshot screened_;
 };
 
 /**
@@ -368,13 +443,28 @@ enum class RadialQuad {
   TreutlerAhlrichs
 };
 
-/** @brief Atomic grid size preset (mirrors GauXC::AtomicGridSizeDefault). */
+/**
+ * @brief Atomic grid size preset (mirrors GauXC::AtomicGridSizeDefault).
+ *
+ * PySCF0 through PySCF9 reproduce the per-element radial and angular sizes of
+ * PySCF's ``Grids.level`` 0-9.
+ */
 enum class AtomicGridSizeDefault {
   FineGrid,
   UltraFineGrid,
   SuperFineGrid,
   GM3,
-  GM5
+  GM5,
+  PySCF0,  ///< PySCF grid level 0
+  PySCF1,  ///< PySCF grid level 1
+  PySCF2,  ///< PySCF grid level 2
+  PySCF3,  ///< PySCF grid level 3
+  PySCF4,  ///< PySCF grid level 4
+  PySCF5,  ///< PySCF grid level 5
+  PySCF6,  ///< PySCF grid level 6
+  PySCF7,  ///< PySCF grid level 7
+  PySCF8,  ///< PySCF grid level 8
+  PySCF9   ///< PySCF grid level 9
 };
 
 /** @brief Pruning scheme for atomic quadratures (mirrors GauXC). */
@@ -494,36 +584,46 @@ struct DiagnosticsSnapshot {
   }
 };
 
-/**
- * @brief Skala ML functional selector.
- *
- * SkalaXC deviation from GauXC: GauXC's functional_type is an ExchCXX
- * functional; here it carries the Skala model selector ("LDA"/"PBE"/"TPSS" or
- * a path to a .fun TorchScript model), consumed when the integrator is built.
- */
+/** @brief Select a TorchScript model by alias or trusted .fun file path. */
+struct TorchScriptModel {
+  std::string name;  ///< Installed model alias or file path.
+};
+
+/** @brief Select the semilocal XC contribution of a named GauXC functional. */
+struct ConventionalFunctional {
+  std::string name;  ///< Built-in functional name (e.g. PBE or BLYP).
+};
+
+/** @brief Discriminated functional selector for the UKS integrator factory. */
 class functional_type {
  public:
-  functional_type() = default;
-
   /**
    * @brief Construct a functional selector.
-   * @param model Model name or path to a TorchScript @c .fun file.
+   * @param model TorchScript model selector.
+   * @throws Exception If the model name or path is empty.
    */
-  functional_type(std::string model) : model_(std::move(model)) {}
+  functional_type(TorchScriptModel model)
+      : functional_type(std::move(model.name), false) {}
 
   /**
-   * @brief Construct a functional selector from a C string.
-   * @param model Model name or path; a null pointer selects an empty model.
+   * @brief Construct a conventional functional selector.
+   * @param functional Functional to integrate through GauXC without a model.
+   * @throws Exception If the functional name is empty.
    */
-  functional_type(const char* model) : model_(model ? model : "") {}
+  functional_type(ConventionalFunctional functional)
+      : functional_type(std::move(functional.name), true) {}
 
-  /** @return Configured model name or path. */
-  const std::string& model() const { return model_; }
-  /** @return Whether no model selector is configured. */
-  bool empty() const { return model_.empty(); }
-
+  /** @return Configured model selector or conventional functional name. */
+  const std::string& name() const { return name_; }
+  /** @return Whether to use GauXC instead of loading a TorchScript model. */
+  bool is_conventional() const { return conventional_; }
  private:
-  std::string model_;
+  functional_type(std::string name, bool conventional)
+      : name_(std::move(name)), conventional_(conventional) {
+    if (name_.empty()) throw Exception("Functional name must not be empty");
+  }
+  std::string name_;
+  bool conventional_;
 };
 
 #ifdef SKALAXC_HAS_HDF5
@@ -644,6 +744,19 @@ struct SKALAXC_EXPORT MolGridFactory {
                                         BatchSize batch_size,
                                         RadialQuad radial_quad,
                                         AtomicGridSizeDefault grid_size);
+  /**
+   * @brief Create a molecular grid with explicit atomic quadrature sizes.
+   * @param mol Molecular geometry in bohr.
+   * @param pruning_scheme Atomic-grid pruning scheme.
+   * @param batch_size Maximum quadrature batch size.
+   * @param radial_quad Radial quadrature scheme.
+   * @param radial_size Number of radial points per atom before pruning.
+   * @param angular_size Number of Lebedev angular points before pruning.
+   * @return Constructed molecular integration grid.
+   */
+  static MolGrid create_default_molgrid(
+      const Molecule& mol, PruningScheme pruning_scheme, BatchSize batch_size,
+      RadialQuad radial_quad, RadialSize radial_size, AngularSize angular_size);
 };
 
 /** @brief Quadrature load balancer (mirrors GauXC::LoadBalancer). */
@@ -767,28 +880,34 @@ class SKALAXC_EXPORT MolecularWeightsFactory {
 
 namespace detail {
 
-/** @brief True if MatrixType advertises row-major storage (e.g. Eigen). */
-template <typename MatrixType, typename = void>
-struct is_row_major_matrix : std::false_type {};
+/** @brief Readable matrix storage requirements for the public adapter. */
 template <typename MatrixType>
-struct is_row_major_matrix<MatrixType,
-                           std::void_t<decltype(MatrixType::IsRowMajor)>>
-    : std::integral_constant<bool, static_cast<bool>(MatrixType::IsRowMajor)> {
-};
+concept ColumnMajorDoubleMatrix = requires(const MatrixType& input) {
+  requires std::same_as<typename MatrixType::value_type, double>;
+  { input.rows() } -> std::convertible_to<std::int64_t>;
+  { input.cols() } -> std::convertible_to<std::int64_t>;
+  { input.data() } -> std::convertible_to<const double*>;
+} && [] {
+  if constexpr (requires { MatrixType::IsRowMajor; })
+    return !static_cast<bool>(MatrixType::IsRowMajor);
+  return true;
+}() && [] {
+  if constexpr (requires { MatrixType::InnerStrideAtCompileTime; })
+    return static_cast<int>(MatrixType::InnerStrideAtCompileTime) == 1;
+  return true;
+}();
 
-/** @brief True if MatrixType advertises a non-unit inner stride. */
-template <typename MatrixType, typename = void>
-struct has_strided_inner_matrix : std::false_type {};
+/** @brief Writable matrix storage requirements for potential outputs. */
 template <typename MatrixType>
-struct has_strided_inner_matrix<
-    MatrixType, std::void_t<decltype(MatrixType::InnerStrideAtCompileTime)>>
-    : std::integral_constant<
-          bool, static_cast<int>(MatrixType::InnerStrideAtCompileTime) != 1> {};
+concept WritableColumnMajorDoubleMatrix =
+    ColumnMajorDoubleMatrix<MatrixType> && requires(MatrixType& output) {
+      { output.data() } -> std::convertible_to<double*>;
+    };
 
 }  // namespace detail
 
 /**
- * @brief SkalaXC ML exchange-correlation integrator (mirrors GauXC).
+ * @brief SkalaXC exchange-correlation integrator (mirrors GauXC).
  *
  * A thin templated facade that marshals the caller's column-major @p MatrixType
  * to/from the non-template evaluation core (detail::IntegratorCore). Only the
@@ -798,6 +917,8 @@ struct has_strided_inner_matrix<
  * exposes @c rows(), @c cols(), and @c data(). Row-major and strided matrix
  * types are unsupported; a matrix whose outer stride differs from @c rows()
  * (for example an @c Eigen::Map with @c OuterStride) is rejected.
+ * Density inputs may be read-only. Potential outputs require writable storage;
+ * the allocating overload also requires a constructible @p MatrixType.
  *
  * @warning An integrator instance is not safe for concurrent calls, moves, or
  * destruction. Serialize access to a shared instance or use one integrator per
@@ -805,7 +926,7 @@ struct has_strided_inner_matrix<
  * process, but under MPI every rank must issue collective evaluations on a
  * communicator in the same order, so do not overlap them on one communicator.
  */
-template <typename MatrixType>
+template <detail::ColumnMajorDoubleMatrix MatrixType>
 class XCIntegrator {
  public:
   using matrix_type = MatrixType;  ///< Caller-provided matrix type.
@@ -813,14 +934,6 @@ class XCIntegrator {
   using exc_vxc_type_uks =
       std::tuple<value_type, matrix_type, matrix_type>;  ///< EXC/VXC result.
   using exc_grad_type = std::vector<value_type>;  ///< Atom-major XC gradient.
-
-  static_assert(std::is_same<value_type, double>::value,
-                "SkalaXC XCIntegrator requires a double matrix type");
-  static_assert(!detail::is_row_major_matrix<MatrixType>::value,
-                "SkalaXC XCIntegrator requires a column-major matrix type");
-  static_assert(!detail::has_strided_inner_matrix<MatrixType>::value,
-                "SkalaXC XCIntegrator requires a matrix type with unit inner "
-                "stride");
 
   XCIntegrator() = default;
 
@@ -848,20 +961,23 @@ class XCIntegrator {
   XCIntegrator& operator=(XCIntegrator&& other) noexcept = default;
 
   /**
-   * @brief Evaluate the UKS ML XC energy and potential (scalar, z).
+   * @brief Evaluate the UKS XC energy and potential (scalar, z).
    *
    * Atomic units. Ps = Pa + Pb and Pz = Pa - Pb for the alpha and beta density
    * matrices in the AO basis. Basis functions follow the BasisSet shell order,
    * with GauXC's order inside a shell. A PySCF density in a spherical basis is
-   * used unchanged when l = 1 shells are Cartesian and the others pure; Cartesian
-   * l >= 2 shells are normalized differently from PySCF's.
-   * The energy is in Hartree; the potentials are its derivatives with respect
-   * to Ps and Pz.
+   * used unchanged when l = 1 shells are Cartesian and the others pure;
+   * Cartesian l >= 2 shells are normalized differently from PySCF's. The energy
+   * is in Hartree; the potentials are its derivatives with respect to Ps and
+   * Pz.
    * @param Ps Scalar density matrix in column-major storage.
    * @param Pz Spin-density matrix in column-major storage.
    * @return XC energy, scalar potential matrix, and spin potential matrix.
    */
-  exc_vxc_type_uks eval_exc_vxc(const MatrixType& Ps, const MatrixType& Pz) {
+  exc_vxc_type_uks eval_exc_vxc(const MatrixType& Ps, const MatrixType& Pz)
+    requires detail::WritableColumnMajorDoubleMatrix<MatrixType> &&
+             std::constructible_from<MatrixType, std::int64_t, std::int64_t>
+  {
     require_core();
     const std::int64_t n = core_->nbf();
     MatrixType VXCs(n, n);
@@ -871,7 +987,8 @@ class XCIntegrator {
   }
 
   /**
-   * @brief Evaluate UKS ML XC energy and potential into caller-owned matrices.
+   * @brief Evaluate UKS XC energy and potential into caller-owned matrices.
+   * @tparam OutputMatrixType Writable column-major double matrix type.
    * @param Ps Scalar density matrix in column-major storage.
    * @param Pz Spin-density matrix in column-major storage.
    * @param VXCs Pre-sized `nbf` by `nbf` scalar potential output.
@@ -881,8 +998,9 @@ class XCIntegrator {
    * invalid. Extents are validated before either output is modified. Under MPI
    * an invalid extent on any rank throws on every rank of the communicator.
    */
+  template <detail::WritableColumnMajorDoubleMatrix OutputMatrixType>
   value_type eval_exc_vxc(const MatrixType& Ps, const MatrixType& Pz,
-                          MatrixType& VXCs, MatrixType& VXCz) {
+                          OutputMatrixType& VXCs, OutputMatrixType& VXCz) {
     require_core();
     // Extents are forwarded rather than checked here: the backend validates
     // them collectively so an invalid shape on one MPI rank fails every rank.
@@ -892,7 +1010,7 @@ class XCIntegrator {
   }
 
   /**
-   * @brief Evaluate the UKS ML XC nuclear gradient (atom-major xyz).
+   * @brief Evaluate the UKS XC nuclear gradient (atom-major xyz).
    *
    * Ps and Pz follow the conventions of eval_exc_vxc. The gradient is the
    * derivative of the XC energy with respect to the nuclear coordinates in
@@ -910,7 +1028,7 @@ class XCIntegrator {
   }
 
   /**
-   * @brief Evaluate the UKS ML XC nuclear gradient into caller-owned storage.
+   * @brief Evaluate the UKS XC nuclear gradient into caller-owned storage.
    *
    * Conventions and units are those of the returning overload above.
    * @param Ps Scalar density matrix in column-major storage.
@@ -922,7 +1040,7 @@ class XCIntegrator {
    * extent on any rank throws on every rank of the communicator.
    */
   void eval_exc_grad(const MatrixType& Ps, const MatrixType& Pz,
-                     exc_grad_type& gradient) {
+                     std::span<double> gradient) {
     require_core();
     core_->eval_exc_grad(data_of(Ps), extent_of(Ps), data_of(Pz), extent_of(Pz),
                          gradient.data(), gradient.size());
@@ -950,27 +1068,22 @@ class XCIntegrator {
 
   template <typename M>
   static auto data_of(M& m) {
-    static_assert(
-        std::is_convertible<decltype(m.data()), const value_type*>::value,
-        "SkalaXC matrices must expose contiguous double data via .data()");
     return m.data();
   }
 
   // Types without outerStride() (plain std-like matrices) are dense.
   template <typename M>
-  static auto outer_stride_of(const M& m, int)
-      -> decltype(static_cast<std::int64_t>(m.outerStride())) {
-    return static_cast<std::int64_t>(m.outerStride());
-  }
-  template <typename M>
-  static std::int64_t outer_stride_of(const M& m, long) {
-    return static_cast<std::int64_t>(m.rows());
+  static std::int64_t outer_stride_of(const M& m) {
+    if constexpr (requires { static_cast<std::int64_t>(m.outerStride()); })
+      return static_cast<std::int64_t>(m.outerStride());
+    else
+      return static_cast<std::int64_t>(m.rows());
   }
 
   template <typename M>
   static detail::MatrixExtent extent_of(const M& m) {
     return {static_cast<std::int64_t>(m.rows()),
-            static_cast<std::int64_t>(m.cols()), outer_stride_of(m, 0)};
+            static_cast<std::int64_t>(m.cols()), outer_stride_of(m)};
   }
 
   std::unique_ptr<detail::IntegratorCore> core_;
@@ -979,7 +1092,7 @@ class XCIntegrator {
 /**
  * @brief Factory for XC integrators (mirrors GauXC::XCIntegratorFactory).
  */
-template <typename MatrixType>
+template <detail::ColumnMajorDoubleMatrix MatrixType>
 class XCIntegratorFactory {
  public:
   /**
@@ -996,8 +1109,8 @@ class XCIntegratorFactory {
         domain_batch_mode_(domain_batch_mode) {}
 
   /**
-   * @brief Build an integrator from a model functional and weighted balancer.
-   * @param func Functional carrying the model selector.
+   * @brief Build an integrator from a functional and weighted balancer.
+   * @param func TorchScript or conventional functional selector.
    * @param lb Load balancer with partitioned weights.
    * @return Ready-to-use XC integrator.
    */

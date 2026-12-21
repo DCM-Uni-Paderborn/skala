@@ -18,6 +18,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Supersede outdated PR runs. Re-runs and other events get a unique group so they never
+  # cancel, or get cancelled by, another run.
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   skala-checkpoint:
     runs-on: ubuntu-latest
@@ -32,7 +38,7 @@ jobs:
     - name: Setup Pixi
       uses: ./.github/actions/setup-pixi
       with:
-        environment: assets
+        environment: model-assets
 
     - name: Download checkpoint
       run: >-
@@ -59,7 +65,7 @@ jobs:
     - name: Setup Pixi
       uses: ./.github/actions/setup-pixi
       with:
-        environment: cpp-integration
+        environment: native-cpu-fortran
 
     - name: Configure and build project
       run: |
@@ -94,7 +100,7 @@ jobs:
     - name: Setup Pixi
       uses: ./.github/actions/setup-pixi
       with:
-        environment: ftorch
+        environment: native-cpu-fortran
 
     - name: Configure, build, and install project
       run: |

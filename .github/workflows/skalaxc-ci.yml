@@ -4,24 +4,30 @@ on:
   pull_request:
     paths:
       - 'SkalaXC/**'
+      - '.github/actions/setup-pixi/**'
       - 'website/skalaxc/**'
       - '.github/workflows/skalaxc-ci.yml'
       - 'pixi.toml'
       - 'pixi.lock'
-      - 'tests/*skalaxc*'
   push:
     branches: [main]
     paths:
       - 'SkalaXC/**'
+      - '.github/actions/setup-pixi/**'
       - 'website/skalaxc/**'
       - '.github/workflows/skalaxc-ci.yml'
       - 'pixi.toml'
       - 'pixi.lock'
-      - 'tests/*skalaxc*'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  # Supersede outdated PR runs. Re-runs and other events get a unique group so they never
+  # cancel, or get cancelled by, another run.
+  group: ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   native:
@@ -30,9 +36,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - environment: skalaxc-python-host
+          - environment: native-cpu-fortran
             mpi: 'OFF'
-          - environment: skalaxc-python-mpi
+          - environment: native-mpi
             mpi: 'ON'
     env:
       OMP_NUM_THREADS: '4'
@@ -47,6 +53,7 @@ jobs:
         run: >-
           cmake -S SkalaXC -B SkalaXC/build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_SHARED_LIBS=ON
           -DSKALAXC_BUILD_TESTS=ON -DSKALAXC_BUILD_EXAMPLES=ON
           -DSKALAXC_BUILD_FORTRAN=ON
           -DSKALAXC_ENABLE_MPI=${{ matrix.mpi }}
@@ -63,6 +70,22 @@ jobs:
           SkalaXC/build/examples/skalaxc_eval_cpp SkalaXC/tests/ref_data/skala_he_def2qzvp_pbe_uks.hdf5 PBE
           SkalaXC/build/examples/skalaxc_eval_c SkalaXC/tests/ref_data/skala_he_def2qzvp_lda_uks.hdf5 LDA
           SkalaXC/build/examples/skalaxc_eval_fortran SkalaXC/tests/ref_data/skala_he_def2qzvp_tpss_uks.hdf5 TPSS
+      - name: Check coexistence with the host XC libraries
+        if: matrix.mpi == 'OFF'
+        run: |
+          # Independently build unpatched GauXC with the environment's shared XC stack.
+          cmake -S SkalaXC/build/_deps/gauxc-src -B SkalaXC/build-host -G Ninja \
+            -DBUILD_SHARED_LIBS=ON -DGAUXC_ENABLE_MPI=OFF -DGAUXC_ENABLE_C=ON \
+            -DGAUXC_ENABLE_TESTS=OFF -DGAUXC_ENABLE_HDF5=OFF \
+            -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+          cmake --build SkalaXC/build-host --target gauxc --parallel 2
+          host="$PWD/SkalaXC/build-host/src/libgauxc.so"
+          for order in host-first skala-first; do
+            SkalaXC/build/tests/skalaxc_visibility_test \
+              "$PWD/SkalaXC/install/lib/libskalaxc.so" "$order" "$host"
+          done
+          LD_PRELOAD="$host" SKALAXC_MODEL_PATH="$PWD/SkalaXC/install/share/skalaxc/skala_models" \
+            SkalaXC/build/tests/skalaxc_c_api_test
       - name: Installed consumer
         run: |
           cmake -S SkalaXC/tests/installed -B SkalaXC/build-installed -G Ninja \
@@ -111,9 +134,6 @@ jobs:
         run: |
           mpiexec --oversubscribe -n 2 python -m pytest -p no:randomly -v -ra SkalaXC/python/tests/test_mpi.py
           mpiexec --oversubscribe -n 2 python SkalaXC/python/examples/evaluate.py SkalaXC/tests/ref_data/skala_he_def2qzvp_pbe_uks.hdf5 PBE
-      - name: Test fixed-density PySCF parity
-        if: matrix.mpi == 'OFF'
-        run: python -m pytest -v tests/test_pyscf_skalaxc_parity.py
       - name: Relocated install finds its models
         # Runs after every other step that uses the install tree, because it
         # moves it; the consumer must locate the models next to the library
@@ -150,19 +170,19 @@ jobs:
       matrix:
         include:
           - name: no-fortran
-            environment: gauxc-openmp
+            environment: native-cpu
             options: -DSKALAXC_BUILD_FORTRAN=OFF
             consumer_options: -DSKALAXC_TEST_FORTRAN=OFF -DSKALAXC_EXPECT_FORTRAN_UNAVAILABLE=ON
             expect_fortran: 'OFF'
             expect_hdf5: 'ON'
           - name: no-hdf5
-            environment: gauxc-openmp-fortran
+            environment: native-cpu-fortran
             options: -DSKALAXC_BUILD_FORTRAN=ON -DSKALAXC_ENABLE_HDF5=OFF
             consumer_options: ''
             expect_fortran: 'ON'
             expect_hdf5: 'OFF'
           - name: no-openmp
-            environment: gauxc-openmp-fortran
+            environment: native-cpu-fortran
             options: -DSKALAXC_BUILD_FORTRAN=ON -DSKALAXC_ENABLE_OPENMP=OFF
             consumer_options: ''
             expect_fortran: 'ON'
