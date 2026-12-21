@@ -1,8 +1,9 @@
 # SkalaXC
 
-SkalaXC is a standalone C++17 exchange-correlation integration library. It
+SkalaXC is a standalone C++20 exchange-correlation integration library. It
 embeds GauXC's lower-level grid, collocation, and assembly machinery behind
-an ABI-isolated public API and owns a TorchScript model per integrator.
+an ABI-isolated public API. An integrator either owns a TorchScript model or
+forwards a named conventional functional to GauXC.
 GauXC, LibTorch, Eigen, and other implementation types do not cross that API.
 
 This is an additional integration path. The existing [GauXC guide](../gauxc/docs/index.rst),
@@ -14,26 +15,42 @@ remain available unchanged.
 Use the existing locked native toolchain from the repository root:
 
 ```bash
-pixi install --locked -e gauxc-openmp-fortran
-pixi run -e gauxc-openmp-fortran cmake -S SkalaXC -B SkalaXC/build -G Ninja \
+pixi install --locked -e native-cpu-fortran
+pixi run -e native-cpu-fortran cmake -S SkalaXC -B SkalaXC/build -G Ninja \
   -DSKALAXC_BUILD_TESTS=ON -DSKALAXC_BUILD_EXAMPLES=ON \
   -DCMAKE_INSTALL_PREFIX="$PWD/SkalaXC/install"
-pixi run -e gauxc-openmp-fortran cmake --build SkalaXC/build --parallel 4
-OMP_NUM_THREADS=4 pixi run -e gauxc-openmp-fortran \
+pixi run -e native-cpu-fortran cmake --build SkalaXC/build --parallel 4
+OMP_NUM_THREADS=4 pixi run -e native-cpu-fortran \
   ctest --test-dir SkalaXC/build --output-on-failure
-pixi run -e gauxc-openmp-fortran cmake --install SkalaXC/build
+pixi run -e native-cpu-fortran cmake --install SkalaXC/build
 ```
 
-Alternatively provide CMake 3.21+, a C++17 compiler, LibTorch, BLAS, HDF5, and
+Alternatively provide CMake 3.25.2+, a C++20 compiler with `std::format` support,
+LibTorch, BLAS, HDF5, and
 nlohmann_json through your own environment. Eigen, GauXC, and test dependencies
-are fetched when unavailable. ExchCXX and IntegratorXX always use GauXC's pinned
-source builds to avoid leaking installed shared C++ dependencies.
+are fetched when unavailable. ExchCXX and IntegratorXX are always built from
+source to avoid leaking installed shared C++ dependencies: ExchCXX uses GauXC's
+pinned revision, and IntegratorXX uses `SKALAXC_INTEGRATORXX_GIT_TAG`.
+GauXC compiles its bundled Gau2Grid sources, and ExchCXX uses its builtin
+backend without LibXC. Installed copies of these libraries are not needed.
+If your host already defines their CMake targets, build SkalaXC separately
+and consume its installed package with `find_package(SkalaXC CONFIG REQUIRED)`.
 The pinned GauXC revision is fetched during configuration; set
 `SKALAXC_GAUXC_SOURCE_DIR` to use an existing checkout instead.
+Configuration uses Git to patch the private build-tree shell header so GauXC
+accepts an initial screening tolerance and finds the outer cutoff without
+a fixed radial step. Use the pinned revision if an alternative checkout's
+shell header is incompatible. The GauXC checkout and installed consumer
+headers are not patched.
+
+The CMake minimum includes CUDA C++20 support. CUDA host compilers must be
+GCC 10+ or Clang 11+ and satisfy the selected CUDA toolkit's upper version bound.
+Building the library also requires libstdc++ 13+ or libc++ 19+ to pass its
+`std::format` feature check; installed public headers require only C++20.
 
 `SKALAXC_BUILD_FORTRAN` is `AUTO` by default: the Fortran API is built when a
 Fortran compiler is found and skipped otherwise. `ON` makes a missing compiler
-an error and `OFF` never builds it. For C/C++ only, use the `gauxc-openmp`
+an error and `OFF` never builds it. For C/C++ only, use the `native-cpu`
 environment (or pass `-DSKALAXC_BUILD_FORTRAN=OFF`).
 
 ## API and tutorial
@@ -57,15 +74,17 @@ The C binding uses `<skalaxc/skalaxc.h>`, opaque handles, status codes, and
 caller-owned output buffers. C-only consumers request the `C` CMake component
 and link the same public target, without a C++ compiler or private headers.
 
-Python binds the public C++ API directly with nanobind. The optional
-`skalaxc-python-host` and `skalaxc-python-mpi` environments add binding build,
-typing, and parity-test dependencies without changing the existing toolchains.
+Python binds the public C++ API directly with nanobind. Both `native-cpu-fortran`
+and `native-mpi` include binding build, typing, and parity-test dependencies.
 The multi-output conda recipe in `recipe/` packages the native library,
 Fortran module, and Python binding; it is rendered by the `skalaxc-package`
 environment. Source installs of the Python package require an installed
 native library selected through `SkalaXC_DIR`.
 
-Models are selected with `LDA`, `PBE`, `TPSS`, or an explicit `.fun` path.
+In C++, use `TorchScriptModel{"LDA"}`, `TorchScriptModel{"PBE"}`,
+`TorchScriptModel{"TPSS"}`, or wrap an explicit `.fun` path.
+Use `ConventionalFunctional{"PBE"}` (for example) to integrate directly
+through GauXC without a `.fun` file.
 Named models resolve from the installed model directory, with
 `SKALAXC_MODEL_PATH` as an explicit runtime override. The `LDA`, `PBE` and
 `TPSS` aliases never resolve from the current working directory. Models are
@@ -100,10 +119,11 @@ rejects an outer stride other than `rows()`.
 MPI is optional (`SKALAXC_ENABLE_MPI=ON`), uses the caller's communicator, and
 requires collective evaluation. An invalid matrix extent or gradient size on
 any rank throws `SkalaXC::Exception` on every rank of the communicator. Use the
-`gauxc-mpi` environment for host MPI, or `gauxc-mpi-fortran` with Fortran.
+`native-mpi` environment for host MPI, including Fortran.
 CUDA is experimental and off by default (`SKALAXC_ENABLE_CUDA=ON` to enable;
 configuration fails if no CUDA compiler is found).
-It requires a compatible CUDA compiler, GPU-enabled LibTorch, and GPU runtime.
+It requires CUDA Toolkit 12.4+, a compatible host compiler with `std::format`
+support, GPU-enabled LibTorch, and GPU runtime.
 LDA/PBE/TPSS energies, potentials, and gradients are covered, including
 repeated evaluation, on an A100 (sm_80). The traditional TorchScript archives
 can fail after their first evaluations with "too many resources requested for

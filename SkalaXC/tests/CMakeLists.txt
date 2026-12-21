@@ -69,7 +69,7 @@ if(SKALAXC_ENABLE_MPI)
   find_package(MPI REQUIRED COMPONENTS CXX)
   target_link_libraries(skalaxc_test_utils PUBLIC MPI::MPI_CXX)
 endif()
-target_compile_features(skalaxc_test_utils PUBLIC cxx_std_17)
+target_compile_features(skalaxc_test_utils PUBLIC cxx_std_20)
 
 add_test(NAME skalaxc_config.hdf5_feature
   COMMAND ${CMAKE_COMMAND}
@@ -78,6 +78,11 @@ add_test(NAME skalaxc_config.hdf5_feature
     -DINTERNAL_CONFIG_HEADER=${PROJECT_BINARY_DIR}/include/skalaxc/skalaxc_config.hpp
     -DPACKAGE_CONFIG=${PROJECT_BINARY_DIR}/SkalaXCConfig.cmake
     -P ${CMAKE_CURRENT_SOURCE_DIR}/check_hdf5_feature.cmake)
+
+add_test(NAME skalaxc_config.cuda_compiler
+  COMMAND ${CMAKE_COMMAND}
+    -DCHECK_MODULE=${PROJECT_SOURCE_DIR}/cmake/skalaxc-check-cuda-compiler.cmake
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/check_cuda_compiler.cmake)
 
 # --- C++ unit tests (Catch2) -------------------------------------------------
 # This target is for focused white-box regression/unit coverage (e.g. MPI
@@ -135,7 +140,7 @@ target_link_libraries(skalaxc_unit_test PRIVATE
   Catch2::Catch2
   ${TORCH_LIBRARIES}
 )
-target_compile_features(skalaxc_unit_test PRIVATE cxx_std_17)
+target_compile_features(skalaxc_unit_test PRIVATE cxx_std_20)
 target_compile_definitions(skalaxc_unit_test PRIVATE
   $<$<BOOL:${SKALAXC_HAS_SOURCE_PREFIX_MAP}>:SKALAXC_EXPECT_RELATIVE_SOURCE_PATHS>
   SKALAXC_TEST_REF_DATA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/ref_data"
@@ -269,7 +274,7 @@ if(SKALAXC_HAS_HDF5)
     HighFive
     Eigen3::Eigen
   )
-  target_compile_features(skalaxc_public_api_test PRIVATE cxx_std_17)
+  target_compile_features(skalaxc_public_api_test PRIVATE cxx_std_20)
   if(SKALAXC_ENABLE_MPI)
     find_package(MPI REQUIRED COMPONENTS CXX)
     target_link_libraries(skalaxc_public_api_test PRIVATE MPI::MPI_CXX)
@@ -356,6 +361,14 @@ else()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
+  # Do not link SkalaXC here: the process must start without its dependencies.
+  add_executable(skalaxc_visibility_test runtime_visibility.c)
+  target_link_libraries(skalaxc_visibility_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(scope IN ITEMS local global)
+    add_test(NAME skalaxc_abi.runtime_visibility_${scope}
+      COMMAND skalaxc_visibility_test $<TARGET_FILE:skalaxc> ${scope})
+  endforeach()
+
   add_test(NAME skalaxc_abi.exported_symbols
     COMMAND ${CMAKE_COMMAND}
       -DNM_EXECUTABLE=${CMAKE_NM}

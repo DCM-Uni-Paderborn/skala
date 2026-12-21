@@ -31,26 +31,46 @@ OMP_NUM_THREADS=4 pixi run -e dev pytest -v --doctest-modules \
 	--durations=50 --durations-min=1.0 skala/src/skala/ skala/tests/
 OMP_NUM_THREADS=4 pixi run -e dev pytest -v model/tests/test_model.py \
 	model/tests/test_utils.py gauxc/tests/ benchmark/tests/
-pixi run -e dev pre-commit run --all-files
+pixi run -e lint pre-commit run --all-files
 ```
+
+On Linux x86_64, `lint` matches CI and checks GPU4PySCF and CuPy types without
+GPU hardware. Running the hooks in `dev` or `default` gives CPU-only type coverage.
+
+Pre-commit checks YAML syntax and fixes trailing whitespace and missing final newlines
+in YAML files, including GitHub Actions workflows.
 
 Set `OMP_NUM_THREADS=4` when running tests locally to match CI.
 
 Build the documentation (main site plus GauXC guide) into `website/_build/html` with
 `pixi run docs`, and check its external links with `pixi run docs-linkcheck`.
 Both commands treat Sphinx warnings as errors, locally and in CI.
-It is published to [microsoft.github.io/skala](https://microsoft.github.io/skala) by the
-[Docs workflow](.github/workflows/docs.yml) on every push to `main` (or by running it manually).
+The [Docs workflow](.github/workflows/docs.yml) saves the HTML artifact for pull requests
+and manual runs. Only a matching push to `main` deploys it to
+[microsoft.github.io/skala](https://microsoft.github.io/skala).
+
+GitHub's fork workflow approval policy applies to PRs from external contributors.
+Once a run is approved, GPU test selection is the same as for other PRs. Review the
+workflow and the code it executes before approving use of the self-hosted runners.
+
+The [PyPI workflow](.github/workflows/pypi.yml) builds distributions on branch pushes.
+To publish the Skala runtime and its three compatibility distributions, push a `v` tag
+matching the version in [the runtime metadata](skala/pyproject.toml). Publication requires
+consistent component versions and validated wheels and source archives for all four packages.
+This does not publish SkalaXC or upload the conda artifact to a channel.
 
 The `dev` environment includes all CPU development, documentation, profiling, packaging,
 and native integration dependencies. Use `dev-gpu` for the equivalent CUDA 12 toolchain.
 Both environments provide unconstrained `pip` and `py-spy` installations so those tools
 do not impose version requirements on the rest of the environment.
 
-Named compatibility environments cover Python 3.11 through 3.13, PySCF 2.14,
-PyTorch 2.12 and 2.13, GPU4PySCF 1.9.0, and CUDA 12 and 13. Keep `pixi.lock`
+Named compatibility environments cover Python 3.11 through 3.13, PySCF 2.15,
+PyTorch 2.14 and 2.15, GPU4PySCF 1.9.3, and CUDA 12 and 13. Keep the GPU4PySCF
+pins in Pixi within the ranges accepted by the CUDA helper packages. Keep `pixi.lock`
 synchronized with changes to `pixi.toml` or any component `pyproject.toml`.
 
+Torch 2.15 GPU builds require CUDA 13. CUDA 12 environments, including `dev-gpu`,
+use Torch 2.14.
 
 ## Model development
 
@@ -81,16 +101,18 @@ OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run -e default \
 On a CUDA-capable runner, execute both CPU and GPU cases by omitting the CPU filter:
 
 ```bash
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run -e gpu-cuda12-torch213 \
-	pytest -v -m model_benchmark -k cuda model/tests/test_traced_model_comparison.py
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run -e gpu-cuda12-torch214 \
+	pytest -v -m model_benchmark model/tests/test_traced_model_comparison.py
 ```
 
-The same comparison can be run as a standalone report. It prints maximum accuracy differences,
-local and published runtime medians, and isolated peak allocations for forward and backward work:
+The runtime and memory benchmarks also report the FP64/FP32 cost ratio for two traces of the
+current model with the same FP32-trained weights. Conversion is outside the measurement;
+peak working allocations exclude resident weights and inputs. Only the local FP32 vs published
+comparison gates performance. The same measurements are available in the standalone report:
 
 ```bash
 pixi run -e default python model/tests/test_traced_model_comparison.py --device cpu
-pixi run -e gpu-cuda12-torch213 python model/tests/test_traced_model_comparison.py --device cuda
+pixi run -e gpu-cuda12-torch214 python model/tests/test_traced_model_comparison.py --device cuda
 ```
 
 Despite that feel free to open issues and PRs proposing model improvements, we are very
