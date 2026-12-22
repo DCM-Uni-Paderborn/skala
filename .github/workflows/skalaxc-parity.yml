@@ -48,11 +48,13 @@ jobs:
       - &build
         name: Build and install SkalaXC
         run: |
+          torch_config=$(python SkalaXC/python/tools/torch_config.py --format cmake)
+          mapfile -t torch_flags <<< "$torch_config"
           cmake -S SkalaXC -B SkalaXC/build-parity -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DSKALAXC_BUILD_FORTRAN=OFF \
             -DSKALAXC_ENABLE_CUDA="$SKALAXC_ENABLE_CUDA" \
             -DCMAKE_INSTALL_PREFIX="$PWD/SkalaXC/install-parity" \
-            $(python SkalaXC/python/tools/torch_config.py --format cmake)
+            "${torch_flags[@]}"
           cmake --build SkalaXC/build-parity --parallel 2
           cmake --install SkalaXC/build-parity
           cmake -DPREFIX="$PWD/SkalaXC/install-parity" -P SkalaXC/tests/check_installed_abi.cmake
@@ -68,8 +70,10 @@ jobs:
 
   gpu-parity:
     needs: cpu-parity
-    if: github.event_name != 'pull_request' || github.base_ref == 'main'
-    runs-on: microsoft-skala-gpu-pool
+    if: >-
+      (github.event_name != 'pull_request' || github.base_ref == 'main') &&
+      (github.repository == 'microsoft/skala' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.SKALA_GPU_RUNNER != ''))
+    runs-on: ${{ github.repository == 'microsoft/skala' && 'microsoft-skala-gpu-pool' || vars.SKALA_GPU_RUNNER }}
     env:
       SKALAXC_ENABLE_CUDA: 'ON'
       CUDAARCHS: native

@@ -197,6 +197,7 @@ def test_contract_checks_nonbaseline_pair_and_inclusive_bound(
                 **{k: arrays[k] for k in keys},
             )
     assert compare(tmp_path)
+    assert compare(tmp_path, cpu_only=True)
     keys = reference_shapes(shapes, case) if case in LIBXC_CODES else shapes
     output = {k: arrays[k] for k in keys}
     output["energy"].fill(float(case == "fp64"))
@@ -207,6 +208,7 @@ def test_contract_checks_nonbaseline_pair_and_inclusive_bound(
         **output,
     )
     assert not compare(tmp_path)  # Only ARM vs GPU is outside the bound.
+    assert compare(tmp_path, cpu_only=True)
 
     # Each later call is within the limit of call 1; only calls 2 and 3 disagree.
     output[key][-1].flat[0] = 0
@@ -230,3 +232,4 @@ def test_contract_checks_nonbaseline_pair_and_inclusive_bound(
             **output,
         )
     assert not compare(tmp_path)
+    assert not compare(tmp_path, cpu_only=True)

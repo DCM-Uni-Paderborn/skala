@@ -28,6 +28,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      gpu: ${{ (github.repository == 'microsoft/skala' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.SKALA_GPU_RUNNER != '')) && 'true' || 'false' }}
     env:
       OMP_NUM_THREADS: 4
     steps:
@@ -66,24 +68,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {platform: x86, runner: ubuntu-latest, device: cpu, environment: default}
-          - {platform: arm, runner: macos-15, device: cpu, environment: default}
-          - {platform: gpu, runner: microsoft-skala-small-gpu-pool, device: cuda, environment: gpu-cuda12-torch214}
-    runs-on: ${{ matrix.runner }}
+        platform: ${{ fromJSON(needs.test.outputs.gpu == 'true' && '["x86","arm","gpu"]' || '["x86","arm"]') }}
+    runs-on: >-
+      ${{ matrix.platform == 'x86' && 'ubuntu-latest' ||
+          matrix.platform == 'arm' && 'macos-15' ||
+          github.repository == 'microsoft/skala' && 'microsoft-skala-small-gpu-pool' ||
+          vars.SKALA_GPU_RUNNER }}
     env:
       OMP_NUM_THREADS: 1
       MKL_NUM_THREADS: 1
       OPENBLAS_NUM_THREADS: 1
       VECLIB_MAXIMUM_THREADS: 1
-      SKALA_CONTRACT_DEVICE: ${{ matrix.device }}
+      SKALA_CONTRACT_DEVICE: ${{ matrix.platform == 'gpu' && 'cuda' || 'cpu' }}
     steps:
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
     - uses: ./.github/actions/setup-pixi
       with:
-        environment: ${{ matrix.environment }}
-        pixi-bin-path: ${{ matrix.device == 'cuda' && format('{0}/bin/pixi', runner.temp) || '' }}
-        post-cleanup: ${{ matrix.device == 'cuda' }}
+        environment: ${{ matrix.platform == 'gpu' && 'gpu-cuda12-torch214' || 'default' }}
+        pixi-bin-path: ${{ matrix.platform == 'gpu' && format('{0}/bin/pixi', runner.temp) || '' }}
+        post-cleanup: ${{ matrix.platform == 'gpu' }}
     - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
       with:
         name: model-contract-inputs
@@ -103,7 +106,7 @@ jobs:
 
   compare-contract:
     name: Check pairwise numerical contract
-    needs: export-contract
+    needs: [test, export-contract]
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -118,4 +121,5 @@ jobs:
       shell: bash
       run: |
         set -o pipefail
-        python model/tests/compare_platform_outputs.py "$RUNNER_TEMP/model-contract" | tee -a "$GITHUB_STEP_SUMMARY"
+        python model/tests/compare_platform_outputs.py "$RUNNER_TEMP/model-contract" \
+          ${{ needs.test.outputs.gpu == 'false' && '--cpu-only' || '' }} | tee -a "$GITHUB_STEP_SUMMARY"
