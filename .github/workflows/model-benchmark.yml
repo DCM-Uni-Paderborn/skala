@@ -23,7 +23,7 @@ jobs:
   cpu:
     name: CPU model benchmark
     if: github.ref == 'refs/heads/main'
-    runs-on: microsoft-skala-cpu-pool
+    runs-on: ${{ github.repository == 'microsoft/skala' && 'microsoft-skala-cpu-pool' || 'ubuntu-latest' }}
     env:
       OMP_NUM_THREADS: 4
       MKL_NUM_THREADS: 4
@@ -47,8 +47,8 @@ jobs:
 
   gpu:
     name: GPU model benchmark
-    if: github.ref == 'refs/heads/main'
-    runs-on: microsoft-skala-small-gpu-pool
+    if: github.ref == 'refs/heads/main' && (github.repository == 'microsoft/skala' || vars.SKALA_GPU_RUNNER != '')
+    runs-on: ${{ github.repository == 'microsoft/skala' && 'microsoft-skala-small-gpu-pool' || vars.SKALA_GPU_RUNNER }}
     env:
       OMP_NUM_THREADS: 4
       MKL_NUM_THREADS: 4

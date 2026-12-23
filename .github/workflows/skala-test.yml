@@ -91,7 +91,8 @@ jobs:
       id: filter
       run: |
         # The checkout is the PR merge commit; its first parent is the base branch.
-        if git diff --name-only HEAD^1 HEAD | grep -qE '^(pixi\.(toml|lock)|\.github/workflows/skala-test\.yml|\.github/actions/setup-pixi/|skala/src/skala/gpu4pyscf/|skala/tests/test_gpu4pyscf_|tools/verify_gpu\.py$)'; then
+        changed_files=$(git diff --name-only HEAD^1 HEAD)
+        if grep -qE '^(pixi\.(toml|lock)|\.github/workflows/skala-test\.yml|\.github/actions/setup-pixi/|skala/src/skala/gpu4pyscf/|skala/tests/test_gpu4pyscf_|tools/verify_gpu\.py$)' <<< "$changed_files"; then
           echo "gpu=true" >> "$GITHUB_OUTPUT"
         else
           echo "gpu=false" >> "$GITHUB_OUTPUT"
@@ -100,11 +101,12 @@ jobs:
   gpu-test:
     needs: gpu-changes
     if: >-
-      !cancelled() && (
+      !cancelled() &&
+      (github.repository == 'microsoft/skala' || (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.SKALA_GPU_RUNNER != '')) && (
         (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') ||
         (github.event_name == 'pull_request' && needs.gpu-changes.outputs.gpu == 'true')
       )
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository == 'microsoft/skala' && matrix.runner || vars.SKALA_GPU_RUNNER }}
     env:
       OMP_NUM_THREADS: 4
     strategy:

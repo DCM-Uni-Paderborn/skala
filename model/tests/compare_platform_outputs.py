@@ -133,8 +133,9 @@ def _report(
     return passed
 
 
-def compare(root: Path) -> bool:
+def compare(root: Path, *, cpu_only: bool = False) -> bool:
     """Gate repeatability and platform agreement only within each functional and precision."""
+    platforms = ("x86", "arm") if cpu_only else PLATFORMS
     shapes = expected_shapes(root / "model-contract-inputs" / "helium_features.json")
     results = {
         case: {
@@ -142,7 +143,7 @@ def compare(root: Path) -> bool:
                 root / f"model-contract-{p}" / f"outputs_{case}.npz",
                 reference_shapes(shapes, case) if case in LIBXC_CODES else shapes,
             )
-            for p in PLATFORMS
+            for p in platforms
         }
         for case in (*PRECISIONS, *LIBXC_CODES)
     }
@@ -172,7 +173,7 @@ def compare(root: Path) -> bool:
                 f"{title}: platform pairs, {label}",
                 {
                     f"{a} vs {b}": _max_gaps(runs[a], selection, runs[b], selection)
-                    for a, b in combinations(PLATFORMS, 2)
+                    for a, b in combinations(platforms, 2)
                 },
                 case=case,
             )
@@ -183,7 +184,7 @@ def compare(root: Path) -> bool:
                 p: _max_gaps(
                     results["native"][p], selection, results["fp64"][p], selection
                 )
-                for p in PLATFORMS
+                for p in platforms
             },
             case=None,
         )
@@ -193,6 +194,10 @@ def compare(root: Path) -> bool:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "artifacts", type=Path, help="Parent of the three model-contract-* directories"
+        "artifacts", type=Path, help="Parent of the model-contract-* directories"
     )
-    raise SystemExit(0 if compare(parser.parse_args().artifacts) else 1)
+    parser.add_argument(
+        "--cpu-only", action="store_true", help="Require and compare x86 and ARM only"
+    )
+    args = parser.parse_args()
+    raise SystemExit(0 if compare(args.artifacts, cpu_only=args.cpu_only) else 1)
